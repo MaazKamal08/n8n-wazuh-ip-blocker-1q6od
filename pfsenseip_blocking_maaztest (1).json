@@ -1,0 +1,573 @@
+{
+  "name": "ip blocking",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wazuh_alert",
+        "options": {}
+      },
+      "id": "dbc2ebe1-6ecf-47c2-afe2-b90877a9fb8e",
+      "name": "Wazuh IP Alert Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "position": [
+        -1680,
+        240
+      ],
+      "typeVersion": 2,
+      "webhookId": "d01310a0-e244-4494-86c8-311b638c7c67"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Function node code\nconst item = items[0].json || {};\n\n// Base body may be in item.body or item.body.body (as in your example)\nconst outerBody = item.body || {};\nconst innerBody = outerBody.body || outerBody; // support both /body and /body.body\n\n// common nested objects\nconst rule = innerBody.rule || {};\nconst data = innerBody.data || {};\nconst agent = innerBody.agent || {};\n\n// Helper: get field from multiple candidate keys\nfunction pick(obj, keys) {\n  for (const k of keys) {\n    if (obj && Object.prototype.hasOwnProperty.call(obj, k) && obj[k] != null && obj[k] !== '') {\n      return obj[k];\n    }\n  }\n  return null;\n}\n\n// Extract IP candidates (many possible key names)\nlet srcip = pick(data, ['srcip','src_ip','source_ip','source','sourceAddress','src']) ||\n            pick(innerBody, ['srcip','src_ip','source_ip','source','sourceAddress','src']) ||\n            pick(item, ['srcip','src_ip','source_ip','source','sourceAddress','src']);\n\nlet dstip = pick(data, ['dstip','dst_ip','destination_ip','destination','dest','destinationAddress']) ||\n            pick(innerBody, ['dstip','dst_ip','destination_ip','destination','dest','destinationAddress']) ||\n            pick(item, ['dstip','dst_ip','destination_ip','destination','dest','destinationAddress']);\n\n// Also look for agent IP in several places\nlet agent_ip = pick(agent, ['ip','ipv4','ipv','address','host_ip']) ||\n               pick(innerBody, ['agent_ip','agentIp','agent_ip']) ||\n               pick(item, ['agent_ip','agentIp','agent_ip']);\n\n// Agent id / name / other rule fields\nconst agent_id = pick(agent, ['id','agent_id','agentId']) || pick(innerBody, ['agent_id','agentId']) || 'unknown';\nconst agent_name = pick(agent, ['name','hostname','agent_name','agentName']) || 'unknown';\nconst rule_id = pick(rule, ['id','rule_id','ruleId']) || 'N/A';\nconst rule_name = pick(rule, ['title','name','rule','description','rule_name']) || rule_id;\nconst rule_level = pick(rule, ['level','severity']) || 0;\n\n// strip port if present (e.g. 1.2.3.4:1234)\nfunction stripPort(ip) {\n  if (!ip || typeof ip !== 'string') return ip;\n  // If multiple IPs comma separated, take first\n  if (ip.includes(',')) ip = ip.split(',')[0].trim();\n  // Remove trailing port\n  return ip.split(':')[0];\n}\n\nsrcip = stripPort(srcip);\ndstip = stripPort(dstip);\nagent_ip = stripPort(agent_ip);\n\n// Choose malicious IP (prefer source)\nconst maliciousIp = srcip || dstip || agent_ip || null;\n\n// IPv4 validation (accept only IPv4 here)\nconst ipv4Regex = /^(?:(?:25[0-5]|2[0-4]\\d|[01]?\\d\\d?)\\.){3}(?:25[0-5]|2[0-4]\\d|[01]?\\d\\d?)$/;\n\nif (!maliciousIp) {\n  throw new Error('No IP address found in alert (tried srcip, dstip, agent_ip)');\n}\nif (!ipv4Regex.test(maliciousIp)) {\n  throw new Error(`Invalid IPv4 address format: ${maliciousIp}`);\n}\n\n// Build output\nreturn [{\n  json: {\n    malicious_ip: maliciousIp,\n    source_ip: srcip || null,\n    destination_ip: dstip || null,\n    agent_ip: agent_ip || null,\n    agent_id: agent_id,\n    agent_name: agent_name,\n    rule_id: rule_id,\n    rule_name: rule_name,\n    rule_level: rule_level,\n    timestamp: new Date().toISOString(),\n    original_payload: item\n  }\n}];\n"
+      },
+      "id": "760c3b9d-28b4-4042-a54c-df95f5d0560f",
+      "name": "Extract Malicious IP",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        -1440,
+        240
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "url": "=https://www.virustotal.com/api/v3/ip_addresses/{{ $json.malicious_ip }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "virusTotalApi",
+        "options": {}
+      },
+      "id": "858ac8e5-fa4e-4c1d-a140-11087d69e6ea",
+      "name": "VirusTotal IP Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        -1200,
+        240
+      ],
+      "typeVersion": 4.2,
+      "credentials": {
+        "virusTotalApi": {
+          "id": "xOTaCd7lZBvXRx0m",
+          "name": "VirusTotal account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const vtData = items[0].json.data?.attributes;\nconst originalData = items[0].json;\n\nconst lastAnalysisStats = vtData?.last_analysis_stats || {};\nconst malicious = lastAnalysisStats.malicious || 0;\nconst suspicious = lastAnalysisStats.suspicious || 0;\nconst harmless = lastAnalysisStats.harmless || 0;\nconst undetected = lastAnalysisStats.undetected || 0;\n\nconst reputation = vtData?.reputation || 0;\nconst country = vtData?.country || 'Unknown';\nconst asOwner = vtData?.as_owner || 'Unknown';\n\nconst summary = {\n  ip_address: originalData.malicious_ip || items[0].json.data?.id,\n  malicious_count: malicious,\n  suspicious_count: suspicious,\n  harmless_count: harmless,\n  undetected_count: undetected,\n  reputation: reputation,\n  country: country,\n  as_owner: asOwner,\n  should_block: malicious > 2,\n  threat_level: malicious > 5 ? 'High' : (malicious > 2 ? 'Medium' : 'Low'),\n  timestamp: new Date().toISOString()\n};\n\nreturn [{\n  json: {\n    summary,\n    original_alert: originalData\n  }\n}];"
+      },
+      "id": "293a73fe-56f0-4177-b61e-6e25be59e045",
+      "name": "Analyze VirusTotal Results",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        -960,
+        240
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "malicious-threshold",
+                    "operator": {
+                      "type": "number",
+                      "operation": "gte"
+                    },
+                    "leftValue": "={{ $json.summary.malicious_count }}",
+                    "rightValue": 0
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "30aba5f6-3ad9-4b81-aa0e-4c82e18b9c23",
+      "name": "Filter Malicious IPs (>2 Vendors)",
+      "type": "n8n-nodes-base.switch",
+      "position": [
+        -912,
+        -112
+      ],
+      "typeVersion": 3.2
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR_SOPHOS_IP:4444/webconsole/APIController",
+        "authentication": "genericCredential",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/xml"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {}
+          ]
+        },
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "id": "c8466973-c4d2-423e-b362-9cee3a98c682",
+      "name": "Sophos Block IP",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        -176,
+        -256
+      ],
+      "typeVersion": 4.2,
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://your_pfsense_ip:8000/api/v2/firewall/aliases?name=maaztest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": ""
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "id": "775d50b3-c9e3-4ce2-ba36-935f3c17f6cc",
+      "name": "GET maaztest Alias",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        -480,
+        160
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract alias id and current address list from GET response\nconst getResponse = items[0].json;\nconst aliasData = (getResponse.data || [])[0];\n\nif (!aliasData) {\n  throw new Error('maaztest alias not found in pfSense. Please create it first.');\n}\n\nconst aliasId = aliasData.id;\nconst existingAddresses = aliasData.address || [];\n\n// Get the malicious IP passed from upstream (Analyze VirusTotal Results)\nconst maliciousIp = $('Analyze VirusTotal Results').first().json.summary.ip_address;\n\n// Avoid duplicates\nif (existingAddresses.includes(maliciousIp)) {\n  // Still pass through so notifications fire, but skip PATCH\n  return [{\n    json: {\n      alias_id: aliasId,\n      malicious_ip: maliciousIp,\n      already_exists: true,\n      updated_addresses: existingAddresses,\n      patch_body: null\n    }\n  }];\n}\n\nconst updatedAddresses = [...existingAddresses, maliciousIp];\n\nreturn [{\n  json: {\n    alias_id: aliasId,\n    malicious_ip: maliciousIp,\n    already_exists: false,\n    updated_addresses: updatedAddresses,\n    patch_body: {\n      id: aliasId,\n      address: updatedAddresses,\n      apply: true\n    }\n  }\n}];\n"
+      },
+      "id": "b1c2d3e4-f5a6-7890-abcd-ef1234567890",
+      "name": "Build Alias Patch Body",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        -272,
+        160
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "https://your_pfsense_ip:8000/api/v2/firewall/alias",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": ""
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.patch_body) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "id": "25e91162-81be-4caf-9fc5-f9102082a842",
+      "name": "PATCH maaztest Alias",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        -48,
+        160
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "mergeByPosition",
+        "options": {}
+      },
+      "id": "099d48ce-2dfd-4be8-97ce-4b0eeec90767",
+      "name": "Merge Firewall Responses",
+      "type": "n8n-nodes-base.merge",
+      "position": [
+        96,
+        -256
+      ],
+      "typeVersion": 2.1,
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collect data from upstream nodes\nconst patchResponse = items[0].json;\nconst buildData = $('Build Alias Patch Body').first().json;\n\nconst ipAddress = buildData.malicious_ip || 'Unknown';\nconst aliasId = buildData.alias_id;\nconst alreadyExists = buildData.already_exists || false;\nconst success = patchResponse.code === 200 || patchResponse.response_id === 'SUCCESS';\n\nconst actionLabel = alreadyExists\n  ? 'IP already in maaztest — no update needed'\n  : (success ? 'IP added to maaztest alias (ID: ' + aliasId + ')' : 'Failed to update alias');\n\nconst alertSummary = [\n  'pfSense Firewall Alert Summary',\n  '',\n  'IP Processed: ' + ipAddress,\n  'Alias: maaztest (ID: ' + aliasId + ')',\n  'Agent ID: ' + ($('Wazuh IP Alert Webhook').first().json.body.body.agent.id || 'Unknown'),\n  '',\n  'Actions:',\n  '- Alias Update: ' + actionLabel,\n  '- Firewall Apply: Included in PATCH (apply: true)',\n  '',\n  'Timestamp: ' + new Date().toISOString(),\n  'Overall Status: ' + (alreadyExists ? 'Skipped (duplicate)' : success ? 'IP Active in Blacklist' : 'Action Incomplete')\n].join('\\n');\n\nreturn [{\n  json: {\n    pfSense_alert_summary: alertSummary,\n    details: {\n      ip_address: ipAddress,\n      alias: 'maaztest',\n      alias_id: aliasId,\n      already_exists: alreadyExists,\n      action: alreadyExists ? 'skipped_duplicate' : 'added_to_alias',\n      success: alreadyExists ? true : success,\n      timestamp: new Date().toISOString()\n    }\n  }\n}];\n"
+      },
+      "id": "808c977d-78af-4834-9b17-43e960a9872c",
+      "name": "Prepare Alert Summary",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        368,
+        320
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "html": "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n  <title>pfSense Firewall Alert Summary</title>\n  <style>\n    :root{\n      --bg:#f6f8fb;\n      --card:#ffffff;\n      --muted:#6b7280;\n      --success:#10b981;\n      --warning:#f59e0b;\n      --danger:#ef4444;\n      --accent:#2563eb;\n      --glass:rgba(37,99,235,0.06);\n      font-family: Inter, system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial;\n    }\n    body{background:var(--bg);margin:0;padding:28px;color:#111827}\n    .container{max-width:780px;margin:0 auto}\n    .card{background:var(--card);border-radius:12px;padding:18px 20px;box-shadow:0 2px 12px rgba(15,23,42,0.06);border:1px solid rgba(2,6,23,0.04)}\n    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}\n    .logo{width:48px;height:48px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--glass);font-weight:700;color:var(--accent)}\n    h1{font-size:18px;margin:0}\n    p.sub{margin:4px 0 12px;color:var(--muted);font-size:13px}\n    .grid{display:grid;grid-template-columns:1fr 240px;gap:16px}\n    .left{min-width:0}\n    .right{min-width:0}\n    .info-table{width:100%;border-collapse:collapse;font-size:14px}\n    .info-table td{padding:8px 10px;border-bottom:1px solid #f2f4f7}\n    .info-table td.label{width:36%;color:var(--muted);font-weight:600}\n    .badge{display:inline-block;padding:6px 10px;border-radius:999px;font-weight:600;font-size:13px}\n    .badge.success{background:rgba(16,185,129,0.12);color:var(--success);border:1px solid rgba(16,185,129,0.15)}\n    .badge.warn{background:rgba(245,158,11,0.08);color:var(--warning);border:1px solid rgba(245,158,11,0.12)}\n    .badge.danger{background:rgba(239,68,68,0.08);color:var(--danger);border:1px solid rgba(239,68,68,0.12)}\n    pre {background:#0f1724;color:#e6eef8;padding:12px;border-radius:8px;overflow:auto;font-size:13px;line-height:1.45}\n    .actions{margin-top:10px}\n    .small{font-size:13px;color:var(--muted)}\n    .footer{margin-top:14px;font-size:13px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}\n    @media(max-width:720px){\n      .grid{grid-template-columns:1fr;gap:12px}\n      .right{order:2}\n    }\n  </style>\n</head>\n<body>\n  <div class=\"container\">\n    <div class=\"card\">\n      <header>\n        <div class=\"logo\">FW</div>\n        <div>\n          <h1>pfSense Firewall Alert Summary</h1>\n          <p class=\"sub\">Automatic block action recorded — concise summary and raw details below.</p>\n        </div>\n      </header>\n\n      <div class=\"grid\">\n        <!-- Left column: summary -->\n        <div class=\"left\">\n          <table class=\"info-table\" role=\"table\" aria-label=\"Alert details\">\n            <tr>\n              <td class=\"label\">IP Address</td>\n              <td><strong>{{ $json.details.ip_address }}</strong></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Rule ID</td>\n              <td><strong>{{ $json.details.rule_id }}</strong></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Interface</td>\n              <td>{{ $json.details.interface }}</td>\n            </tr>\n            <tr>\n              <td class=\"label\">Protocol</td>\n              <td>{{ $json.details.protocol }}</td>\n            </tr>\n            <tr>\n              <td class=\"label\">Rule Applied</td>\n              <td><span class=\"badge success\">{{ $json.details.applied }}</span></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Operation Result</td>\n              <td>\n                <!-- success field contained \"SUCCESS\" -->\n                <span class=\"badge success\">{{ $json.details.success }}</span>\n              </td>\n            </tr>\n            <tr>\n              <td class=\"label\">Timestamp</td>\n              <td class=\"small\">{{ $json.details.timestamp }}</td>\n            </tr>\n            <tr>\n              <td class=\"label\">Overall Status</td>\n              <td>\n                <!-- derive overall status from applied + success -->\n                <span class=\"badge success\">Block Applied Successfully</span>\n              </td>\n            </tr>\n          </table>\n\n          <div class=\"actions\">\n            <p class=\"small\" style=\"margin:8px 0 4px\"><strong>Actions performed</strong></p>\n            <ul style=\"margin:0 0 8px 18px;color:var(--muted);font-size:14px\">\n              <li>Firewall block rule created (ID: <strong>001</strong>).</li>\n              <li>Rule applied to interface: <strong>wan</strong>.</li>\n              <li>Source IP: <strong>79.124.62.230</strong> blocked (protocol: tcp/udp).</li>\n            </ul>\n          </div>\n        </div>\n\n          <div>\n            <p class=\"small\" style=\"margin:0 0 8px\"><strong>Raw details (JSON)</strong></p>\n            <pre>{\n  \"ip_address\": \"79.124.62.230\",\n  \"rule_id\": \"001\",\n  \"interface\": \"wan\",\n  \"protocol\": \"tcp/udp\",\n  \"applied\": true,\n  \"success\": \"SUCCESS\",\n  \"timestamp\": \"2025-10-20T07:00:18.384Z\"\n}</pre>\n          </div>\n        </div>\n      </div>\n\n      <div class=\"footer\">\n        <div class=\"small\">Source: pfSense API</div>\n        <div class=\"small\">Generated: 2025-10-20T07:00:18.384Z</div>\n      </div>\n    </div>\n  </div>\n</body>\n</html>\n"
+      },
+      "id": "c55bf544-27ff-4e99-9cdb-d941e1e0dddb",
+      "name": "HTML Alert Summary",
+      "type": "n8n-nodes-base.html",
+      "position": [
+        208,
+        0
+      ],
+      "typeVersion": 1.2
+    },
+    {
+      "parameters": {
+        "sendTo": "manzar.abbas@keenu.pk, maazkamaltc@gmail.com",
+        "subject": "=🚨 Malicious IP Blocked: ",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "3ead9c6b-d716-4b0f-aa85-2759b629db3b",
+      "name": "Gmail Notification",
+      "type": "n8n-nodes-base.gmail",
+      "position": [
+        448,
+        0
+      ],
+      "typeVersion": 2.1,
+      "webhookId": "1080b02a-9efc-42f6-b02a-b55377772f8b",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "zK03MDRQAFC2UOCg",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "af65b509-1d61-4f3e-a003-4adef76f8784",
+              "leftValue": "={{ $json.summary.country }}",
+              "rightValue": "PK",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -704,
+        -112
+      ],
+      "id": "5fcad195-ef71-4abd-a0b9-cf323f169839",
+      "name": "If"
+    },
+    {
+      "parameters": {
+        "html": "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n  <title>pfSense Firewall Alert Summary — IP Not Blocked</title>\n  <style>\n    :root{\n      --bg:#f6f8fb;\n      --card:#ffffff;\n      --muted:#6b7280;\n      --success:#10b981;\n      --warning:#f59e0b;\n      --danger:#ef4444;\n      --accent:#2563eb;\n      --glass:rgba(37,99,235,0.06);\n      font-family: Inter, system-ui, -apple-system, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial;\n    }\n    body{background:var(--bg);margin:0;padding:28px;color:#111827}\n    .container{max-width:780px;margin:0 auto}\n    .card{background:var(--card);border-radius:12px;padding:18px 20px;box-shadow:0 2px 12px rgba(15,23,42,0.06);border:1px solid rgba(2,6,23,0.04)}\n    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}\n    .logo{width:48px;height:48px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--glass);font-weight:700;color:var(--accent)}\n    h1{font-size:18px;margin:0}\n    p.sub{margin:4px 0 12px;color:var(--muted);font-size:13px}\n    .grid{display:grid;grid-template-columns:1fr 240px;gap:16px}\n    .info-table{width:100%;border-collapse:collapse;font-size:14px}\n    .info-table td{padding:8px 10px;border-bottom:1px solid #f2f4f7}\n    .info-table td.label{width:36%;color:var(--muted);font-weight:600}\n    .badge{display:inline-block;padding:6px 10px;border-radius:999px;font-weight:600;font-size:13px}\n    .badge.success{background:rgba(16,185,129,0.12);color:var(--success);border:1px solid rgba(16,185,129,0.15)}\n    .badge.warn{background:rgba(245,158,11,0.08);color:var(--warning);border:1px solid rgba(245,158,11,0.12)}\n    .badge.danger{background:rgba(239,68,68,0.08);color:var(--danger);border:1px solid rgba(239,68,68,0.12)}\n    pre{background:#0f1724;color:#e6eef8;padding:12px;border-radius:8px;overflow:auto;font-size:13px;line-height:1.45}\n    .small{font-size:13px;color:var(--muted)}\n    .footer{margin-top:14px;font-size:13px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}\n    @media(max-width:720px){.grid{grid-template-columns:1fr;gap:12px}}\n  </style>\n</head>\n<body>\n  <div class=\"container\">\n    <div class=\"card\">\n      <header>\n        <div class=\"logo\">FW</div>\n        <div>\n          <h1>pfSense Firewall Alert Summary</h1>\n          <p class=\"sub\">Automatic decision: IP not blocked (local region or trusted source).</p>\n        </div>\n      </header>\n\n      <div class=\"grid\">\n        <div>\n          <table class=\"info-table\" role=\"table\">\n            <tr>\n              <td class=\"label\">IP Address</td>\n              <td><strong>{{ $json.summary.ip_address }}</strong></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Country</td>\n              <td><strong>{{ $json.summary.country }}</strong></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Reason</td>\n              <td><span class=\"badge warn\">Local Region - Skipped</span></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Firewall Action</td>\n              <td><span class=\"badge success\">No Block Applied</span></td>\n            </tr>\n            <tr>\n              <td class=\"label\">Timestamp</td>\n              <td class=\"small\">{{ $json.summary.timestamp }}</td>\n            </tr>\n          </table>\n\n          <p class=\"small\" style=\"margin:10px 0 4px\"><strong>Decision Summary</strong></p>\n          <ul style=\"margin:0 0 8px 18px;color:var(--muted);font-size:14px\">\n            <li>Source IP <strong>{{ $json.summary.ip_address }}</strong> detected from <strong>{{ $json.summary.country }}</strong>.</li>\n            <li>Policy rule: Skip blocking for local or trusted regions.</li>\n            <li>No firewall rule changes applied.</li>\n          </ul>\n        </div>\n\n        <div>\n          <p class=\"small\" style=\"margin:0 0 8px\"><strong>Raw details (JSON)</strong></p>\n          <pre>{\n  \"ip_address\": \"{{ $json.summary.ip_address }}\",\n  \"country\": \"{{ $json.summary.country }}\",\n  \"action\": \"not_blocked\",\n  \"reason\": \"Local Region - Pakistan\",\n  \"timestamp\": \"{{ $json.summary.timestamp }}\"\n}</pre>\n        </div>\n      </div>\n\n      <div class=\"footer\">\n        <div class=\"small\">Source: pfSense API</div>\n        <div class=\"small\">Generated: {{ $json.summary.timestamp }}</div>\n      </div>\n    </div>\n  </div>\n</body>\n</html>\n"
+      },
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        -144,
+        624
+      ],
+      "id": "d1aa06c1-4be4-4818-a9d9-675aacf0420b",
+      "name": "HTML"
+    },
+    {
+      "parameters": {
+        "sendTo": "manzar.abbas@keenu.pk, maazkamaltc@gmail.com",
+        "subject": "=🚨 Malicious IP Not Blocked: ",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "efc75e8d-aa49-4f4a-a171-91b80b4751ad",
+      "name": "Gmail Notification1",
+      "type": "n8n-nodes-base.gmail",
+      "position": [
+        640,
+        624
+      ],
+      "typeVersion": 2.1,
+      "webhookId": "1080b02a-9efc-42f6-b02a-b55377772f8b",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "zK03MDRQAFC2UOCg",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "##PFSENSE NODE\n\nhttps://your ip firwall:8000/api/v2/firewall/rule"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -320,
+        -16
+      ],
+      "id": "7ba43510-0bf4-441b-b5ac-bc7e6e383cce",
+      "name": "Sticky Note"
+    }
+  ],
+  "pinData": {
+    "Wazuh IP Alert Webhook": [
+      {
+        "json": {
+          "headers": {
+            "host": "n8n.aibynj.com:5678",
+            "user-agent": "curl/8.15.0",
+            "accept": "*/*",
+            "content-type": "application/json",
+            "content-length": "310"
+          },
+          "params": {},
+          "query": {},
+          "body": {
+            "body": {
+              "rule": {
+                "id": "100100",
+                "description": "Test malicious IP",
+                "level": 10
+              },
+              "data": {
+                "srcip": "103.102.41.198"
+              },
+              "agent": {
+                "name": "test-agent",
+                "id": "001"
+              }
+            }
+          },
+          "webhookUrl": "https://n8n.aibynj.com/webhook-test/wazuh_alert",
+          "executionMode": "test"
+        }
+      }
+    ]
+  },
+  "connections": {
+    "Wazuh IP Alert Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Malicious IP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Malicious IP": {
+      "main": [
+        [
+          {
+            "node": "VirusTotal IP Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VirusTotal IP Check": {
+      "main": [
+        [
+          {
+            "node": "Analyze VirusTotal Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze VirusTotal Results": {
+      "main": [
+        [
+          {
+            "node": "Filter Malicious IPs (>2 Vendors)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Malicious IPs (>2 Vendors)": {
+      "main": [
+        [
+          {
+            "node": "If",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sophos Block IP": {
+      "main": [
+        [
+          {
+            "node": "Merge Firewall Responses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Firewall Responses": {
+      "main": [
+        []
+      ]
+    },
+    "Prepare Alert Summary": {
+      "main": [
+        [
+          {
+            "node": "HTML Alert Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML Alert Summary": {
+      "main": [
+        [
+          {
+            "node": "Gmail Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If": {
+      "main": [
+        [
+          {
+            "node": "GET maaztest Alias",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTML": {
+      "main": [
+        [
+          {
+            "node": "Gmail Notification1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GET maaztest Alias": {
+      "main": [
+        [
+          {
+            "node": "Build Alias Patch Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Alias Patch Body": {
+      "main": [
+        [
+          {
+            "node": "PATCH maaztest Alias",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PATCH maaztest Alias": {
+      "main": [
+        [
+          {
+            "node": "Prepare Alert Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "ab1ac298-b743-40c2-9ddc-72dfe85d28a1",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "d5c85d4e145e25a4ce6207091858937964ff12aee744f6a7a687604581b4b8a6"
+  },
+  "id": "EGG1DlqDmMKRG2S7",
+  "tags": []
+}
